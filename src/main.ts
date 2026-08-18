@@ -1,140 +1,191 @@
 import './style.css';
-import { createInitialState, getStatus, getStatusLabel } from './app-state';
-import { ToyMotion } from './toy-motion';
-import { ToyRenderer } from './toy-renderer';
-import { CicadaSoundEngine } from './cicada-sound';
-import { Controls } from './controls';
-import { AccessibilityHandler } from './accessibility';
+import { BambooCicadaRenderer } from './renderer';
+import { PhysicsEngine } from './physics';
+import { CicadaSoundEngine } from './sound';
 
 class BambooCicadaApp {
-  private state = createInitialState();
   private canvas: HTMLCanvasElement;
-  private motion: ToyMotion;
-  private renderer: ToyRenderer;
+  private ctx: CanvasRenderingContext2D;
+  private renderer: BambooCicadaRenderer;
+  private physics: PhysicsEngine;
   private sound: CicadaSoundEngine;
-  private controls: Controls;
-  private statusLabel: HTMLElement;
-  private speedLabel: HTMLElement;
-  private soundStarted = false;
+
+  private isDragging = false;
+  private lastMousePos: { x: number; y: number } | null = null;
+  private isMuted = false;
+  private volume = 0.7;
+  private autoMode = false;
+  private autoAngle = 0;
 
   constructor() {
-    const app = document.querySelector<HTMLDivElement>('#app')!;
+    this.canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
+    this.ctx = this.canvas.getContext('2d')!;
 
-    // Create layout
-    app.innerHTML = `
-      <div class="app-container">
-        <header class="app-header">
-          <div class="title-section">
-            <h1 class="app-title">竹知了</h1>
-            <p class="app-subtitle">转一转,听见夏天</p>
-          </div>
-        </header>
+    this.setupCanvas();
 
-        <main class="app-main">
-          <canvas id="toy-canvas"></canvas>
-          <div class="hint">拖动手柄试试</div>
-        </main>
+    const centerX = this.canvas.width / 2;
+    const centerY = this.canvas.height / 2;
 
-        <footer class="app-footer">
-          <div class="status-bar">
-            <span class="status-label">待机</span>
-            <span class="speed-label">0 rpm</span>
-          </div>
-        </footer>
-      </div>
-    `;
-
-    this.canvas = document.querySelector<HTMLCanvasElement>('#toy-canvas')!;
-    this.statusLabel = document.querySelector('.status-label')!;
-    this.speedLabel = document.querySelector('.speed-label')!;
-
-    // Initialize modules
-    this.renderer = new ToyRenderer(this.canvas);
-    this.motion = new ToyMotion(this.canvas, this.state);
+    this.renderer = new BambooCicadaRenderer(this.ctx, centerX, centerY);
+    this.physics = new PhysicsEngine(centerX, centerY);
     this.sound = new CicadaSoundEngine();
-    this.controls = new Controls(document.querySelector('.app-header')!);
-    new AccessibilityHandler(this.state);
 
-    // Set motion center
-    this.motion.setCenterPoint(this.renderer.getCenterX(), this.renderer.getCenterY());
-
-    // Setup controls
-    this.controls.setMuteToggleHandler((muted) => {
-      this.state.isMuted = muted;
-    });
-
-    this.controls.setVolumeChangeHandler((volume) => {
-      this.state.volume = volume;
-    });
-
-    // Setup interaction
-    this.setupInteraction();
-
-    // Start loop
-    this.loop();
-
-    // Handle resize
-    window.addEventListener('resize', () => {
-      this.renderer.resize();
-      this.motion.setCenterPoint(this.renderer.getCenterX(), this.renderer.getCenterY());
-    });
+    this.setupControls();
+    this.setupEventListeners();
+    this.animate();
   }
 
-  private setupInteraction() {
-    this.canvas.addEventListener('pointerdown', async (e) => {
-      // Start sound on first interaction
-      if (!this.soundStarted) {
-        await this.sound.start();
-        this.soundStarted = true;
-        document.querySelector('.hint')?.remove();
+  private setupCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = this.canvas.getBoundingClientRect();
+
+    this.canvas.width = rect.width * dpr;
+    this.canvas.height = rect.height * dpr;
+
+    this.ctx.scale(dpr, dpr);
+    this.canvas.style.width = rect.width + 'px';
+    this.canvas.style.height = rect.height + 'px';
+  }
+
+  private setupControls() {
+    const muteBtn = document.querySelector<HTMLButtonElement>('#muteBtn')!;
+    const volumeSlider = document.querySelector<HTMLInputElement>('#volumeSlider')!;
+    const autoBtn = document.querySelector<HTMLButtonElement>('#autoBtn')!;
+    const resetBtn = document.querySelector<HTMLButtonElement>('#resetBtn')!;
+    const waCounter = document.querySelector<HTMLSpanElement>('#waCounter')!;
+
+    muteBtn.addEventListener('click', () => {
+      this.isMuted = !this.isMuted;
+      muteBtn.textContent = this.isMuted ? '🔇' : '🔊';
+    });
+
+    volumeSlider.addEventListener('input', () => {
+      this.volume = parseFloat(volumeSlider.value);
+    });
+
+    autoBtn.addEventListener('click', () => {
+      this.autoMode = !this.autoMode;
+      autoBtn.textContent = this.autoMode ? '⏸ 停止' : '▶️ 自动甩';
+      if (this.autoMode) {
+        this.isDragging = false;
       }
-      this.motion.handlePointerDown(e);
     });
 
-    this.canvas.addEventListener('pointermove', (e) => {
-      this.motion.handlePointerMove(e);
+    resetBtn.addEventListener('click', () => {
+      this.physics.reset();
+      waCounter.textContent = '0';
     });
 
-    this.canvas.addEventListener('pointerup', () => {
-      this.motion.handlePointerUp();
+    // 空格键切换自动模式
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        autoBtn.click();
+      }
     });
-
-    this.canvas.addEventListener('pointercancel', () => {
-      this.motion.handlePointerUp();
-    });
-
-    // Make canvas focusable for keyboard
-    this.canvas.tabIndex = 0;
-    this.canvas.setAttribute('role', 'application');
-    this.canvas.setAttribute('aria-label', '竹知了互动玩具');
   }
 
-  private loop() {
-    const now = performance.now();
-    const deltaTime = (now - this.state.lastTime) / 1000;
-    this.state.lastTime = now;
+  private setupEventListeners() {
+    // 鼠标事件
+    this.canvas.addEventListener('mousedown', (e) => {
+      if (!this.autoMode) {
+        this.isDragging = true;
+        const rect = this.canvas.getBoundingClientRect();
+        this.lastMousePos = {
+          x: e.clientX - rect.left,
+          y: e.clientY - rect.top
+        };
+        this.sound.start();
+      }
+    });
 
-    // Update motion
-    this.motion.update(deltaTime);
+    window.addEventListener('mousemove', (e) => {
+      if (this.isDragging && this.lastMousePos) {
+        const rect = this.canvas.getBoundingClientRect();
+        const currentPos = {
+          x: e.clientX - rect.left,
+          y: e.clientY - rect.top
+        };
 
-    // Update sound
-    if (this.soundStarted) {
-      this.sound.update(this.state.angularVelocity, this.state.isMuted, this.state.volume);
+        this.physics.updateFromMouse(currentPos.x, currentPos.y);
+        this.lastMousePos = currentPos;
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      this.isDragging = false;
+      this.lastMousePos = null;
+    });
+
+    // 触屏事件
+    this.canvas.addEventListener('touchstart', (e) => {
+      if (!this.autoMode) {
+        e.preventDefault();
+        this.isDragging = true;
+        const touch = e.touches[0];
+        const rect = this.canvas.getBoundingClientRect();
+        this.lastMousePos = {
+          x: touch.clientX - rect.left,
+          y: touch.clientY - rect.top
+        };
+        this.sound.start();
+      }
+    });
+
+    this.canvas.addEventListener('touchmove', (e) => {
+      if (this.isDragging) {
+        e.preventDefault();
+        const touch = e.touches[0];
+        const rect = this.canvas.getBoundingClientRect();
+        const currentPos = {
+          x: touch.clientX - rect.left,
+          y: touch.clientY - rect.top
+        };
+
+        this.physics.updateFromMouse(currentPos.x, currentPos.y);
+        this.lastMousePos = currentPos;
+      }
+    });
+
+    this.canvas.addEventListener('touchend', () => {
+      this.isDragging = false;
+      this.lastMousePos = null;
+    });
+  }
+
+  private animate = () => {
+    // 自动模式
+    if (this.autoMode) {
+      this.autoAngle += 0.08; // 自动转速
+      const radius = 120;
+      const anchorX = this.canvas.width / 2 + Math.cos(this.autoAngle) * radius;
+      const anchorY = this.canvas.height / 2 + Math.sin(this.autoAngle) * radius;
+      this.physics.updateFromMouse(anchorX, anchorY);
     }
 
-    // Render
-    this.renderer.render(this.state);
+    // 物理更新
+    this.physics.update(1 / 60);
 
-    // Update status
-    const status = getStatus(this.state.angularVelocity);
-    this.statusLabel.textContent = getStatusLabel(status);
+    // 声音更新
+    const omega = this.physics.getAngularVelocity();
+    this.sound.update(omega, this.isMuted, this.volume);
 
-    const rpm = Math.round(Math.abs(this.state.angularVelocity) / 6);
-    this.speedLabel.textContent = `${rpm} rpm`;
+    // 渲染
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 
-    requestAnimationFrame(() => this.loop());
-  }
+    const state = this.physics.getState();
+    this.renderer.render(state);
+
+    // 更新哇数统计
+    if (!this.autoMode) {
+      const waCount = this.physics.getWaCount();
+      document.querySelector<HTMLSpanElement>('#waCounter')!.textContent =
+        waCount.toString();
+    }
+
+    requestAnimationFrame(this.animate);
+  };
 }
 
-// Start app
+// 启动应用
 new BambooCicadaApp();
